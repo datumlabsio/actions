@@ -40,8 +40,10 @@ on:
         description: >-
           Also install this Node version, for a project whose tests shell out
           to a Node tool (polaris's mcp-server compiles with esbuild, and its
-          tests install the pinned esbuild with npm). Empty, the default,
-          installs no Node, so no caller changes until it sets this.
+          tests install the pinned esbuild with npm). Pass an exact version
+          (22.23.5, not 22), or the same commit can test against a different
+          Node. Empty, the default, installs no Node, so no caller changes
+          until it sets this.
         type: string
         default: ""
 
