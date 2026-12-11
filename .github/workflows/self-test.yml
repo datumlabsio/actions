@@ -261,6 +261,16 @@ jobs:
     with:
       working-directory: tests/fixtures/python-ok
 
+  # The same, with node-version set. The fixture's only test fails unless Node
+  # 22 and npm are on PATH, so the Install Node step is proved to run and to be
+  # visible to pytest. python-ci above, with the input unset, proves the
+  # default installs nothing and changes nothing.
+  python-ci-node:
+    uses: ./.github/workflows/python-ci.yml
+    with:
+      working-directory: tests/fixtures/python-node-ok
+      node-version: "22"
+
   # dbt-ci run against a fixture project on duckdb, so `dbt build` and the
   # contract check are genuinely exercised with no warehouse and no
   # credentials. A change to the shared sqlfluff config or the coverage script
