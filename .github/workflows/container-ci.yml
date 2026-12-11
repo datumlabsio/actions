@@ -154,6 +154,37 @@ on:
           never move.
         type: string
         default: "ubuntu-latest"
+      test-target:
+        description: >-
+          A Dockerfile stage that runs tests and is never shipped, e.g. a stage
+          FROM a digest-pinned Playwright image that runs `npm run test:e2e`.
+          The `test-target` job builds it with `--target`, pushes nothing and
+          loads nothing, and fails if the stage fails. It is refused if it is
+          the Dockerfile's last stage or if a later stage uses it, because then
+          the shipped image would contain or depend on it. NEVER built when
+          `publish` is true or `version` is set: a release does not run it.
+          Empty, the default, builds no test stage, as before.
+        type: string
+        default: ""
+      test-paths:
+        description: >-
+          Only build `test-target` when a pull request changes one of these
+          paths. Git glob pathspecs relative to the REPOSITORY ROOT (not
+          working-directory), separated by spaces or newlines, e.g.
+          `mcp-server/viewer/**`. Empty builds it on every run where
+          test-target is set. On anything other than a pull request it always
+          builds, because a run that cannot tell what changed must not skip
+          the tests.
+        type: string
+        default: ""
+
+    outputs:
+      test-target:
+        description: >-
+          What the test-target job did: `built` (the stage built, so its
+          tests passed), `skipped-paths` (no listed path changed), or empty
+          (test-target unset, or a run that publishes).
+        value: ${{ jobs.test-target.outputs.result }}
 
 # Deliberately no `permissions:` block at the top: publish takes what the caller
 # grants (packages or id-token write); declaring id-token would break every caller.
@@ -488,6 +519,188 @@ jobs:
           if [ -n "$notes" ]; then
             echo "::warning::Ran degraded: ${notes}"
           fi
+
+  # A STAGE THAT RUNS TESTS AND IS NEVER SHIPPED. Off unless `test-target` is
+  # set. Its own job, named `test-target` whatever the stage is called, so a
+  # caller can require `<its job> / test-target` once the tests are stable
+  # (docs/container-ci.md says how).
+  #
+  # Never on a run that publishes: a release ships what build-scan scanned
+  # and does not run tests a pull request already ran. publish does not need
+  # this job and build-scan does not either -- the shipped image never waits
+  # for it, and BuildKit does not build a stage the shipped target does not
+  # use, so build-scan never runs these tests by accident.
+  #
+  # When `test-paths` is set and a pull request touched none of them, the job
+  # still runs and SUCCEEDS, saying so: a required check that vanished would
+  # block the pull request instead.
+  test-target:
+    needs: lint
+    if: ${{ always() && inputs.test-target != '' && !inputs.publish && inputs.version == '' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') }}
+    name: test-target
+    # The same placement as lint. It never runs when publishing, but the
+    # expression is kept identical so tests/runner_label_kill_switch.py holds
+    # it to one rule.
+    runs-on: ${{ (inputs.publish || vars.DATUM_RUNNER_OFFLINE == 'true') && 'ubuntu-latest' || inputs.runner-label }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      BUILD_ARGS: ${{ inputs.build-args }}
+      TEST_TARGET: ${{ inputs.test-target }}
+      TEST_PATHS: ${{ inputs.test-paths }}
+      EVENT_NAME: ${{ github.event_name }}
+    outputs:
+      result: ${{ steps.build.outputs.result || steps.decide.outputs.result }}
+    steps:
+      # Depth 2: on a pull request HEAD is GitHub's merge commit, so HEAD^1 is
+      # the base branch and `git diff HEAD^1 HEAD` is exactly what the pull
+      # request changes. No API call, so no permission beyond contents: read.
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+
+      # Anything this cannot decide, it builds. A run that quietly checks
+      # nothing is worse than one that checks too much (changed-paths.yml
+      # makes the same call).
+      - name: Did a listed path change
+        id: decide
+        run: |
+          set -euo pipefail
+          read -ra patterns <<< "$(tr '\n' ' ' <<< "${TEST_PATHS:-}")"
+          run=true
+          if [ "${#patterns[@]}" -eq 0 ]; then
+            why="test-paths is empty, so it builds on every run"
+          elif [ "${EVENT_NAME:-}" != pull_request ]; then
+            why="a ${EVENT_NAME:-unknown} run has no pull request to compare, so it builds"
+          elif ! git rev-parse -q --verify 'HEAD^2' > /dev/null; then
+            why="HEAD is not a pull request merge commit, so it builds"
+          else
+            specs=()
+            for p in "${patterns[@]}"; do specs+=(":(top,glob)$p"); done
+            if ! hits=$(git diff --name-only 'HEAD^1' HEAD -- "${specs[@]}"); then
+              why="git could not compare against the base, so it builds"
+            elif [ -n "$hits" ]; then
+              why="$(wc -l <<< "$hits" | tr -d ' ') listed file(s) changed, first: $(head -1 <<< "$hits")"
+            else
+              run=false
+              why="this pull request changes nothing under: ${patterns[*]}"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          [ "$run" = true ] || echo "result=skipped-paths" >> "$GITHUB_OUTPUT"
+          echo "why=$why" >> "$GITHUB_OUTPUT"
+          echo "::notice::test-target '$TEST_TARGET': $why."
+
+      # "Never shipped" is checked, not assumed. If the test stage were the
+      # LAST stage it would be the default target, so build-scan would scan and
+      # publish would push the test image. If a later stage used it (FROM it,
+      # COPY --from it, a mount from it), every build of the shipped image --
+      # a release's included -- would run the tests and could carry them.
+      - name: The test stage is not the shipped one
+        if: ${{ steps.decide.outputs.run == 'true' }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TEST_TARGET" =~ ^[A-Za-z][A-Za-z0-9_.-]*$ ]]; then
+            echo "::error::test-target '$TEST_TARGET' is not a Dockerfile stage name."
+            exit 1
+          fi
+          if [ ! -f "$DOCKERFILE" ]; then
+            echo "::error::$DOCKERFILE not found in $(pwd)."
+            exit 1
+          fi
+          target=$(tr '[:upper:]' '[:lower:]' <<< "$TEST_TARGET")
+          # One line per stage: its name (empty if unnamed), a tab, its base.
+          stages=()
+          while IFS= read -r line; do stages+=("$line"); done < <(awk '
+            tolower($1) == "from" {
+              base = ""; name = ""
+              for (i = 2; i <= NF; i++) {
+                if ($i ~ /^--/) continue
+                if (base == "") { base = $i; continue }
+                if (tolower($i) == "as" && i < NF) { name = $(i + 1); break }
+              }
+              print tolower(name) "\t" tolower(base)
+            }' "$DOCKERFILE")
+          at=-1
+          for i in "${!stages[@]}"; do
+            if [ "${stages[$i]%%$'\t'*}" = "$target" ]; then at=$i; break; fi
+          done
+          if [ "$at" -lt 0 ]; then
+            echo "::error::$DOCKERFILE has no stage named '$TEST_TARGET' (FROM ... AS $TEST_TARGET)."
+            exit 1
+          fi
+          if [ "$at" -eq $(( ${#stages[@]} - 1 )) ]; then
+            echo "::error::'$TEST_TARGET' is the last stage of $DOCKERFILE, so it is the image build-scan scans and publish ships. Move it above the shipped stage."
+            exit 1
+          fi
+          for (( i = at + 1; i < ${#stages[@]}; i++ )); do
+            if [ "${stages[$i]#*$'\t'}" = "$target" ]; then
+              echo "::error::A later stage of $DOCKERFILE is FROM '$TEST_TARGET', so building the shipped image would run the tests too."
+              exit 1
+            fi
+          done
+          # Comments skipped: a note saying nothing may COPY --from it is not
+          # a use. No -q, so the first grep is never cut off mid-write.
+          re="(^|[[:space:],])(--)?from=${target//./\\.}([[:space:],]|$)"
+          if grep -v '^[[:space:]]*#' "$DOCKERFILE" | grep -Ei "$re" > /dev/null; then
+            echo "::error::$DOCKERFILE copies or mounts from '$TEST_TARGET', so building the shipped image would run the tests too."
+            exit 1
+          fi
+          echo "'$TEST_TARGET' is stage $(( at + 1 )) of ${#stages[@]}, and no later stage uses it."
+
+      # The same builder build-scan uses on a GitHub-hosted runner; a
+      # self-hosted runner builds with its daemon's own (see build-scan).
+      - if: ${{ steps.decide.outputs.run == 'true' && runner.environment != 'self-hosted' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.temp }}
+
+      # --target the test stage, the same build-args as the shipped build, the
+      # runner's own platform. type=cacheonly: nothing is pushed, loaded or
+      # written out; the result is whether the stage's RUN steps passed.
+      # --progress=plain so a failing test's output is in the log, not folded.
+      - name: Build the test stage
+        id: build
+        if: ${{ steps.decide.outputs.run == 'true' }}
+        run: |
+          set -euo pipefail
+          build_args=()
+          while IFS= read -r arg; do
+            [ -n "$arg" ] || continue
+            build_args+=(--build-arg "$arg")
+          done <<< "${BUILD_ARGS:-}"
+          docker buildx build -f "$DOCKERFILE" --target "$TEST_TARGET" \
+            ${build_args[@]+"${build_args[@]}"} \
+            --provenance=false --sbom=false \
+            --progress=plain \
+            --output type=cacheonly .
+          echo "result=built" >> "$GITHUB_OUTPUT"
+
+      - name: What this job did
+        if: always()
+        env:
+          RUN: ${{ steps.decide.outputs.run }}
+          WHY: ${{ steps.decide.outputs.why }}
+          OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          {
+            echo "### container-ci / test-target"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Stage | \`${TEST_TARGET}\` in \`${DOCKERFILE}\` |"
+            if [ "${RUN:-}" = true ]; then
+              echo "| Built | ${OUTCOME:-not reached} |"
+            else
+              echo "| Built | **no**: nothing it tests changed |"
+            fi
+            echo "| Why | ${WHY:-not decided} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Pushes what build-scan scanned and builds nothing. A separate job that
   # `needs` the scan, rather than a step after it: a step can be reached by a
