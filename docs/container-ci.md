@@ -50,8 +50,12 @@ Set `gate-on: CRITICAL` once the real number is known. Same phase-in as §11 cov
 | `latest` | `true` | also move `latest` to this build, pushed after the SHA and version tags. Set `false` for a registry with tag immutability (Artifact Registry), which refuses to move it |
 | `also-registry` | *(empty)* | a second registry, reached by Workload Identity, that gets **the same scanned image** under the SHA and version, never `latest`. One build for both; see [`also-registry`](#also-registry) |
 | `runner-label` | `ubuntu-latest` | where `lint` and the amd64 `build-scan` leg run. **Ignored when `publish` is true.** `publish` and the arm64 leg never move; see [`runner-label`](#runner-label) |
+| `test-target` | *(empty)* | a Dockerfile stage that runs tests and is **never shipped**, built by its own job, `test-target`, with `--target`; nothing is pushed or loaded. **Never built when `publish` is true or `version` is set.** Refused if it is the last stage or a later stage uses it; see [`test-target`](#test-target) |
+| `test-paths` | *(empty)* | only build `test-target` when a pull request changes one of these git glob pathspecs, relative to the **repository root**, separated by spaces or newlines (`mcp-server/viewer/**`). Empty: every run. Anything but a pull request: always builds |
 
 `publish` defaults to false deliberately. A pull request from a fork must not be able to push an image.
+
+One output, `test-target`: `built` (the stage built, so its tests passed), `skipped-paths` (no `test-paths` path changed), or empty (`test-target` unset, or a run that publishes).
 
 ### `build-args`
 
@@ -122,6 +126,60 @@ For a pull request's image checks. In polaris they were most of the paid minutes
 
 **What the runner needs.** Docker in **rootless** mode, never the `docker` group: membership of that group is root on the machine, for every job. The daemon must run the containerd image store (the default for a new Docker 29 install), because the self-hosted leg builds with the daemon's own builder, and that builder can only write the OCI archive the scan reads with that store. The docker-container builder used on GitHub-hosted runners needs a privileged BuildKit container, which rootless Docker cannot fully grant. QEMU needs root to register, so a `platforms` value that would need it fails the leg at once, saying so. Setup is in [`self-hosted-runners.md`](self-hosted-runners.md#docker-for-image-checks).
 
+### `test-target`
+
+A stage of the image's own Dockerfile that runs tests while it builds, and is never shipped. The first user is polaris's mcp-server, whose viewer is tested with Playwright in a sandboxed iframe: a browser the shipped image must not carry, and a 2 GB image no other check needs.
+
+```dockerfile
+# Above the shipped stage, never last: the last stage is what ships.
+# Pinned by digest, like every base (DL3006); Renovate raises it.
+FROM mcr.microsoft.com/playwright:v<version>-noble@sha256:<digest> AS viewer-e2e
+WORKDIR /viewer
+COPY viewer/package.json viewer/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY viewer/ ./
+RUN npm run test:e2e
+
+FROM python:3.12-slim@sha256:<digest>
+# ... the shipped image, unchanged
+```
+
+```yaml
+container-mcp-server:
+  needs: changes
+  if: ${{ contains(format(' {0} ', needs.changes.outputs.changed), ' mcp-server ') }}
+  uses: datumlabsio/actions/.github/workflows/container-ci.yml@<the first release with test-target>
+  permissions:
+    contents: read
+    packages: write
+  with:
+    working-directory: mcp-server
+    publish: false
+    runner-label: datum
+    test-target: viewer-e2e
+    test-paths: |
+      mcp-server/viewer/**
+      mcp-server/Dockerfile
+```
+
+**Its own job, named `test-target`** whatever the stage is called, so the check is `<calling job> / test-target` (`container-mcp-server / test-target` above) and stays that when the stage is renamed. It runs beside `build-scan`; neither `build-scan` nor `publish` waits for it, and BuildKit builds only the stages the shipped target uses, so the shipped image never runs these tests.
+
+**Never on a release.** With `publish: true` or a `version`, the job is skipped, whatever `test-target` says. A release ships what `build-scan` scanned; the tests ran on the pull request.
+
+**Only when a listed path changed.** On a pull request the job compares GitHub's merge commit with its first parent — exactly what the pull request changes, not what the base gained since — against `test-paths`, git glob pathspecs from the repository root: `dir/**` is everything under `dir`, and `*` does not cross a `/`. Nothing matched: the job **succeeds** and says so, rather than vanishing, and the output is `skipped-paths`. Whenever it cannot tell — a push, a merge queue, `workflow_dispatch`, no merge commit, a git error — it builds: a run that quietly checks nothing is worse than one that checks too much.
+
+**List the Dockerfile in `test-paths`**, and anything else the stage `COPY`s. Otherwise a Renovate bump of the Playwright digest changes only the Dockerfile and merges without running the tests it could break.
+
+**"Never shipped" is checked, not assumed.** The job fails, before building, if the stage is the Dockerfile's last stage (it would be what `build-scan` scans and `publish` pushes), if there is no stage of that name, or if a later stage is `FROM` it or copies or mounts `from=` it (every build of the shipped image, a release's included, would then run the tests). The build is `--target <stage> --output type=cacheonly`: nothing is pushed, loaded or written out, and a failing `RUN` fails the job with its output in the log (`--progress=plain`). It gets the same `build-args` as the shipped build, and builds for the runner's own platform only.
+
+**Where it runs.** Like `lint`: `runner-label`, unless the org kill switch is on. On a self-hosted runner it builds with the daemon's builder, so a passing stage stays in that daemon's build cache, and a rerun with identical inputs is a cache hit that does not run the tests again. Identical inputs, identical result; change anything the stage copies and it runs.
+
+#### Making it a required check
+
+Not required by default; make it one once it has been stable for a while. In the calling repository: **Settings → Rules → Rulesets**, the ruleset protecting the default branch, **Require status checks to pass**, and add `<calling job> / test-target`: a called workflow's checks are named `<calling job> / <called job>`.
+
+**The calling job must report on every pull request for that to work.** Inside container-ci the check always reports when `test-target` is set: success when nothing listed changed, skipped on a release, which GitHub counts as passing. But a calling job skipped by its *own* `if:` — `container-mcp-server` above, on a pull request that does not touch `mcp-server/` — reports no `container-mcp-server / test-target` at all, and a required check that never reports blocks the pull request forever ([`changed-paths.md`](changed-paths.md#what-it-does-not-do)). Either require it only where the calling job runs unconditionally, or require an aggregating job in the caller that `needs` it.
+
 ## The hadolint config
 
 The lint stage reads `<config-dir>/hadolint.yaml` if the repo has vendored one, exactly as it reads `container-tool-versions.txt`. **Absent means unchanged** — hadolint's built-in defaults, which is what every caller got before the file existed.
@@ -141,5 +199,7 @@ I wrote the capitalised form from memory and it would have 404'd on the first ru
 `self-test` runs the workflow against `tests/fixtures/container-ok` — which builds for real, from a base pinned by a **resolvable** digest, because a fixture that cannot build proves nothing about a workflow whose job is building. It runs it a second time with `platforms: linux/amd64,linux/arm64`, so the multi-platform path (a native arm64 leg, a build, SBOM and scan per platform) is exercised on every pull request too.
 
 `publish` never pushes anywhere real from `self-test` — a pull request from a fork must never be able to — so `container-publish-end-to-end` runs its own `Build`, `Join` and `Push` steps, cut out of the workflow file, against a registry that lives only inside that job. It asserts the registry holds exactly the scanned manifests under the right tags, that the second registry never gets `latest`, that one platform is pushed as a plain manifest, and that one changed byte in a scanned layer, or a platform whose archive never arrived, stops publish before it pushes. `tests/merge_oci_unit.py` runs 26 further cases against the shipped copy of the merge.
+
+`test-target` is run three times against `tests/fixtures/container-test-target`, whose `test` stage runs unittest above the shipped stage: with `test-paths: "**"` (must build), with a path no pull request touches (must be skipped on a pull request — which also proves the merge-commit diff works on GitHub — and built on a push), and with a `version` (must not run). A job then checks each call's `test-target` output, and that the plain `container-ci` call, with the input unset, reports nothing. `tests/container_test_target.py` runs the job's own steps, cut out of the workflow: the path decision in a real git repository with a merge commit, the stage-order guard against every wrong order, and the fixture built twice, once as is and once with a build argument that makes its test fail — which must fail the build, or a dropped `--target` would pass by building the shipped stage instead.
 
 And directly against `tests/fixtures/container-bad`, which must be refused: `:latest`, unpinned apt packages, no cache cleanup, `ADD` from a URL, and a shell-form `CMD`.

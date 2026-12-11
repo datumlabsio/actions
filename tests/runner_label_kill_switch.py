@@ -63,6 +63,9 @@ PARTIAL = {
                        "((inputs.publish || vars.DATUM_RUNNER_OFFLINE == "
                        "'true') && 'ubuntu-latest' || inputs.runner-label) }}"),
         "publish": "ubuntu-latest",
+        # Builds a test stage and holds no credential. It never runs when
+        # publishing, and keeps lint's expression all the same.
+        "test-target": NOT_WHEN_PUBLISHING,
     },
 }
 

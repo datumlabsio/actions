@@ -774,6 +774,100 @@ jobs:
     with:
       working-directory: tests/fixtures/container-hadolint-config
 
+  # test-target: a Dockerfile stage that runs tests and is never shipped,
+  # against a fixture whose `test` stage runs unittest and whose shipped stage
+  # comes last. Three calls, one per way the job decides, and a job that reads
+  # what each one did. publish stays false here as everywhere in self-test.
+  #
+  # `**` matches every path, so on a pull request the stage builds because a
+  # listed path changed -- through the same merge-commit diff a caller gets.
+  container-ci-test-target:
+    uses: ./.github/workflows/container-ci.yml
+    # Same startup-time grant as the jobs above: permission is checked before
+    # any `if:`, so a skipped publish job still has to be grantable.
+    permissions:
+      contents: read
+      packages: write
+    with:
+      working-directory: tests/fixtures/container-test-target
+      test-target: test
+      test-paths: "**"
+
+  # A path no pull request touches. On a pull request the stage must be
+  # skipped -- which is also the proof that the job found GitHub's merge
+  # commit, since without it the job builds rather than guess. On a push to
+  # main there is no pull request to compare, so it must build.
+  container-ci-test-target-paths:
+    uses: ./.github/workflows/container-ci.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      working-directory: tests/fixtures/container-test-target
+      test-target: test
+      test-paths: |
+        tests/fixtures/container-test-target/never-changes/**
+
+  # A run that carries a version is a release, and a release never runs the
+  # test stage, whatever test-target says.
+  container-ci-test-target-release:
+    uses: ./.github/workflows/container-ci.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      working-directory: tests/fixtures/container-test-target
+      test-target: test
+      version: v0.0.0-selftest
+
+  container-ci-test-target-outputs:
+    needs:
+      - container-ci
+      - container-ci-test-target
+      - container-ci-test-target-paths
+      - container-ci-test-target-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Each call did what its inputs say
+        env:
+          UNSET: ${{ needs.container-ci.outputs.test-target }}
+          MATCHED: ${{ needs.container-ci-test-target.outputs.test-target }}
+          UNMATCHED: ${{ needs.container-ci-test-target-paths.outputs.test-target }}
+          RELEASE: ${{ needs.container-ci-test-target-release.outputs.test-target }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "unset='$UNSET' matched='$MATCHED' unmatched='$UNMATCHED' release='$RELEASE' on $EVENT"
+          fail=0
+          [ -z "$UNSET" ] || { echo "::error::test-target unset, yet the job reported '$UNSET'"; fail=1; }
+          [ "$MATCHED" = built ] || { echo "::error::a listed path changed, yet the stage was '$MATCHED', not built"; fail=1; }
+          if [ "$EVENT" = pull_request ]; then want=skipped-paths; else want=built; fi
+          [ "$UNMATCHED" = "$want" ] || { echo "::error::no listed path changed on a $EVENT run: want '$want', got '$UNMATCHED'"; fail=1; }
+          [ -z "$RELEASE" ] || { echo "::error::a run with a version built the test stage ('$RELEASE')"; fail=1; }
+          exit "$fail"
+
+  # The job's own steps, cut out of container-ci.yml: which runs decide to
+  # build, the stage-order guard, and -- the half a passing build cannot show
+  # -- that a failing test in the stage FAILS the build. Without that, a
+  # dropped `--target` would build the shipped stage, run no test and pass.
+  container-ci-test-target-blocks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.temp }}
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet --disable-pip-version-check pyyaml
+
+      - name: test-target builds only when it should, never ships, and fails with its tests
+        run: python3 tests/container_test_target.py --build
+
   # publish, end to end. self-test never pushes anywhere real -- a pull request
   # from a fork must never be able to -- so publish's push path had no test,
   # and every release was its first run. This runs container-ci's own Build,
