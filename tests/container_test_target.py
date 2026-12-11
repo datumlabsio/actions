@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""container-ci's `test-target` job: it runs only when a listed path changed,
-never on a release, never builds the shipped stage, and a failing test fails it.
+"""container-ci's `test-target` job: it builds only when a listed path changed,
+never on a release, never builds the shipped stage, checks that whether or
+not a listed path changed, and a failing test fails it.
 
 The job's own steps are cut out of container-ci.yml and run here, so the copy
 tested is the copy that ships:
@@ -9,7 +10,12 @@ tested is the copy that ships:
     merge commit, the shape GitHub checks out for a pull request. A change on
     the BASE side must not count; only what the pull request changes does.
   * "The test stage is not the shipped one" runs against Dockerfiles that get
-    the stage order wrong in each way it can be wrong.
+    the stage order wrong in each way it can be wrong, a mount from it in
+    each place a mount can name it included.
+  * The job's steps are then walked in order, each step's `if:` honoured, on a
+    pull request that changes no listed path: the build is skipped, the
+    never-shipped check still runs, and a Dockerfile that fails it fails the
+    job. Running the guard's script alone cannot show that; its `if:` can.
   * With --build, "Build the test stage" builds tests/fixtures/container-test-target
     twice: as is, which must pass, and with BREAK_THE_TEST=yes, which must
     FAIL. A passing build alone proves nothing: if `--target` were dropped, the
@@ -20,6 +26,7 @@ Run: python3 tests/container_test_target.py [--build]   (needs PyYAML)
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,6 +89,11 @@ check("neither build-scan nor publish waits for it",
       "test-target" not in needs("build-scan") and "test-target" not in needs("publish"))
 co = next(s for s in job["steps"] if "actions/checkout@" in str(s.get("uses")))
 check("checks out the merge commit's parents", (co.get("with") or {}).get("fetch-depth") == 2)
+check("does not leave the token in .git/config", (co.get("with") or {}).get("persist-credentials") is False,
+      repr(co.get("with")))
+guard_step = next(s for s in job["steps"] if s.get("name") == "The test stage is not the shipped one")
+check("the never-shipped check does not wait on the path decision",
+      "decide" not in str(guard_step.get("if", "")), repr(guard_step.get("if")))
 check("the workflow says what it did, as an output",
       "jobs.test-target.outputs.result" in on["outputs"]["test-target"]["value"])
 
@@ -192,6 +204,30 @@ guard = [
      TEST + SHIPPED + "COPY --from=test /src /src\n", "test", "copies or mounts"),
     ("a mount from it: refused",
      TEST + SHIPPED.replace("CMD", "RUN --mount=type=bind,from=test,target=/t true\nCMD"), "test", "copies or mounts"),
+    ("a mount whose FIRST option is from=: refused",
+     TEST + SHIPPED.replace("CMD", "RUN --mount=from=test,target=/t true\nCMD"), "test", "copies or mounts"),
+    ("a cache mount from it: refused",
+     TEST + SHIPPED.replace("CMD", "RUN --mount=type=cache,from=test,target=/root/.cache true\nCMD"),
+     "test", "copies or mounts"),
+    ("a mount whose LAST option is from=: refused",
+     TEST + SHIPPED.replace("CMD", "RUN --mount=type=bind,target=/t,from=test true\nCMD"), "test", "copies or mounts"),
+    ("a mount from it, on a continuation line, in capitals: refused",
+     TEST + SHIPPED.replace("CMD", "RUN --mount=type=cache,target=/c \\\n    --MOUNT=FROM=TEST,target=/t true\nCMD"),
+     "test", "copies or mounts"),
+    ("a quoted mount from it: refused",
+     TEST + SHIPPED.replace("CMD", 'RUN --mount="type=bind,from=test,target=/t" true\nCMD'), "test", "copies or mounts"),
+    ("a mount from a stage that only shares a prefix is fine",
+     TEST + "FROM python AS test-data\nRUN true\n" + SHIPPED.replace("CMD", "RUN --mount=from=test-data,target=/t true\nCMD"),
+     "test", True),
+    ("copying from it by number (--from=0, the first FROM): refused",
+     TEST + SHIPPED + "COPY --from=0 /src /src\n", "test", "copies or mounts"),
+    ("a mount from it by number: refused",
+     "FROM python AS base\nRUN true\n" + TEST + SHIPPED.replace("CMD", "RUN --mount=from=1,target=/t true\nCMD"),
+     "test", "copies or mounts"),
+    ("copying from ANOTHER stage by number is fine",
+     "FROM python AS base\nRUN true\n" + TEST + SHIPPED + "COPY --from=0 /src /src\n", "test", True),
+    ("a number only matches whole: --from=10 is not stage 1",
+     "FROM python AS base\nRUN true\n" + TEST + SHIPPED + "COPY --from=10 /src /src\n", "test", True),
     ("a name that is not a stage name: refused", TEST + SHIPPED, "te st", "is not a Dockerfile stage name"),
 ]
 for name, dockerfile, target, want in guard:
@@ -203,6 +239,93 @@ for name, dockerfile, target, want in guard:
         # it does not support also exits non-zero.
         ok = p.returncode == 0 if want is True else (p.returncode != 0 and want in said)
         check(name, ok, said.strip()[-300:])
+
+# --- the job, step by step, honouring each step's `if:` ------------------
+def evaluate(text, outputs, outcomes, failed):
+    """A step's `if:` or an env value, for the few expression shapes this job
+    uses. Anything else fails loudly: a walk that guessed would prove nothing."""
+    e = text.strip()
+    if e.startswith("${{") and e.endswith("}}"):
+        e = e[3:-2].strip()
+    e = re.sub(r"steps\.([\w-]+)\.outputs\.([\w-]+)", lambda m: repr(outputs.get(m[1], {}).get(m[2], "")), e)
+    e = re.sub(r"steps\.([\w-]+)\.outcome", lambda m: repr(outcomes.get(m[1], "")), e)
+    e = e.replace("runner.environment", repr("github-hosted"))
+    status = any(f in e for f in ("always()", "success()", "failure()", "cancelled()"))
+    e = (e.replace("always()", "True").replace("success()", repr(not failed))
+          .replace("failure()", repr(failed)).replace("cancelled()", "False")
+          .replace("&&", " and ").replace("||", " or "))
+    e = re.sub(r"!(?!=)", " not ", e)
+    leftover = re.sub(r"'[^']*'|\b(True|False|and|or|not)\b|==|!=|[()\s]", "", e)
+    if leftover:
+        sys.exit(f"FAIL: the walk cannot evaluate {text!r} (left: {leftover!r}); teach it, do not guess")
+    return eval(e), status  # only the tokens checked just above are left
+
+
+def walk(cwd, **env):
+    """Run test-target's steps in order the way the runner would. `uses:` steps
+    and the docker build are not run, only recorded; nothing here needs them."""
+    outputs, outcomes, ran, failed, said = {}, {}, [], False, ""
+    with tempfile.NamedTemporaryFile("r", delete=False) as summary:
+        summary_path = summary.name
+    try:
+        for s in job["steps"]:
+            key = s.get("id") or s.get("name") or s.get("uses")
+            go, status = evaluate(s["if"], outputs, outcomes, failed) if "if" in s else (True, False)
+            go = go if status else go and not failed
+            if not go:
+                outcomes[key] = "skipped"
+                continue
+            if "uses" in s or s.get("name") == "Build the test stage":
+                ran.append(f"{key} (not run here)")
+                outcomes[key] = "success"
+                continue
+            step_env = {k: str(evaluate(v, outputs, outcomes, failed)[0]) if "${{" in str(v) else str(v)
+                        for k, v in (s.get("env") or {}).items()}
+            p, out = bash(s["run"], cwd, GITHUB_STEP_SUMMARY=summary_path, **env, **step_env)
+            ran.append(key)
+            said += p.stdout + p.stderr
+            outputs[key] = out
+            outcomes[key] = "success" if p.returncode == 0 else "failure"
+            failed = failed or p.returncode != 0
+        result = evaluate(job["outputs"]["result"], outputs, outcomes, failed)[0]
+        return dict(failed=failed, ran=ran, outcomes=outcomes, said=said, result=result,
+                    summary=Path(summary_path).read_text())
+    finally:
+        os.unlink(summary_path)
+
+
+print("the never-shipped check runs whether or not a listed path changed")
+MOUNTS_IT = TEST + SHIPPED.replace("CMD", "RUN --mount=from=test,target=/t true\nCMD")
+walks = [
+    # name, Dockerfile, what the pull request changes, want the job to fail with
+    ("nothing listed changed, the Dockerfile is right: build skipped, check ran, job passes",
+     (FIXTURE / "Dockerfile").read_text(), ["README.md"], None),
+    ("nothing listed changed, a later stage mounts from it: the job FAILS",
+     MOUNTS_IT, ["README.md"], "copies or mounts"),
+    ("nothing listed changed, the test stage is last: the job FAILS",
+     SHIPPED + TEST, ["README.md"], "is the last stage"),
+    ("a listed path changed, the Dockerfile is right: check ran, the build is next",
+     (FIXTURE / "Dockerfile").read_text(), ["mcp-server/viewer/src/a.ts"], None),
+]
+for name, dockerfile, pr_files, want in walks:
+    with tempfile.TemporaryDirectory() as tmp:
+        cwd = pull_request(tmp, pr_files)
+        (cwd / "Dockerfile").write_text(dockerfile)  # the working tree only; the diff is HEAD^1..HEAD
+        w = walk(cwd, TEST_TARGET="test", TEST_PATHS=VIEWER, EVENT_NAME="pull_request",
+                 DOCKERFILE="Dockerfile", BUILD_ARGS="")
+        changed = pr_files != ["README.md"]
+        ok = w["outcomes"].get("guard") == ("success" if want is None else "failure")
+        if want is None:
+            ok = ok and not w["failed"] and "| Never shipped | success |" in w["summary"]
+            if changed:
+                ok = ok and "build (not run here)" in w["ran"]
+            else:
+                ok = ok and w["outcomes"].get("build") == "skipped" and w["result"] == "skipped-paths"
+        else:
+            ok = ok and w["failed"] and want in w["said"] and w["outcomes"].get("build") == "skipped"
+            ok = ok and "| Never shipped | failure |" in w["summary"]
+        check(name, ok, f"ran {w['ran']}, outcomes {w['outcomes']}, result {w['result']!r}, "
+                        f"{w['said'].strip()[-300:]}")
 
 # --- the stage really runs, and a failing test fails the job ---------------
 if "--build" in sys.argv:
@@ -221,4 +344,5 @@ else:
 if FAILURES:
     print(f"\nFAIL  {len(FAILURES)}: " + "; ".join(FAILURES))
     sys.exit(1)
-print("\nPASS  test-target runs only when it should, never ships, and fails when its tests do")
+print("\nPASS  test-target builds only when it should, never ships, checks so even when it skips the build, "
+      "and fails when its tests do")

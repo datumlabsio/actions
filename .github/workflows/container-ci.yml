@@ -161,15 +161,17 @@ on:
           The `test-target` job builds it with `--target`, pushes nothing and
           loads nothing, and fails if the stage fails. It is refused if it is
           the Dockerfile's last stage or if a later stage uses it, because then
-          the shipped image would contain or depend on it. NEVER built when
-          `publish` is true or `version` is set: a release does not run it.
+          the shipped image would contain or depend on it; that is checked on
+          every run of the job, even one test-paths skips the build on. NEVER
+          built when `publish` is true or `version` is set: a release does not
+          run it.
           Empty, the default, builds no test stage, as before.
         type: string
         default: ""
       test-paths:
         description: >-
           Only build `test-target` when a pull request changes one of these
-          paths. Git glob pathspecs relative to the REPOSITORY ROOT (not
+          paths. The never-shipped check runs either way. Git glob pathspecs relative to the REPOSITORY ROOT (not
           working-directory), separated by spaces or newlines, e.g.
           `mcp-server/viewer/**`. Empty builds it on every run where
           test-target is set. On anything other than a pull request it always
@@ -532,8 +534,10 @@ jobs:
   # use, so build-scan never runs these tests by accident.
   #
   # When `test-paths` is set and a pull request touched none of them, the job
-  # still runs and SUCCEEDS, saying so: a required check that vanished would
-  # block the pull request instead.
+  # still runs, skips only the build, and SUCCEEDS, saying so: a required check
+  # that vanished would block the pull request instead. The never-shipped
+  # check still runs then: it is cheap, and it guards the release image, which
+  # a pull request can break without touching any listed path.
   test-target:
     needs: lint
     if: ${{ always() && inputs.test-target != '' && !inputs.publish && inputs.version == '' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') }}
@@ -558,11 +562,14 @@ jobs:
     steps:
       # Depth 2: on a pull request HEAD is GitHub's merge commit, so HEAD^1 is
       # the base branch and `git diff HEAD^1 HEAD` is exactly what the pull
-      # request changes. No API call, so no permission beyond contents: read.
+      # request changes. No API call, so no permission beyond contents: read,
+      # and nothing after the checkout talks to GitHub, so the token is not
+      # left in .git/config for the build to read.
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 2
+          persist-credentials: false
 
       # Anything this cannot decide, it builds. A run that quietly checks
       # nothing is worse than one that checks too much (changed-paths.yml
@@ -601,8 +608,13 @@ jobs:
       # publish would push the test image. If a later stage used it (FROM it,
       # COPY --from it, a mount from it), every build of the shipped image --
       # a release's included -- would run the tests and could carry them.
+      #
+      # On EVERY run of this job, including one where no listed path changed
+      # and the build below is skipped: the Dockerfile can be broken by a
+      # change test-paths does not list, and the check costs nothing. (A
+      # release skips the whole job, this check with it.)
       - name: The test stage is not the shipped one
-        if: ${{ steps.decide.outputs.run == 'true' }}
+        id: guard
         run: |
           set -euo pipefail
           if ! [[ "$TEST_TARGET" =~ ^[A-Za-z][A-Za-z0-9_.-]*$ ]]; then
@@ -644,9 +656,15 @@ jobs:
               exit 1
             fi
           done
+          # `COPY --from=<it>` and a mount's `from=<it>` wherever it sits in
+          # the mount's options: `--mount=from=<it>`,
+          # `--mount=type=cache,from=<it>,...`. By name, any case, or by the
+          # stage's number (`--from=0` is the first FROM). Whole value only, so
+          # `test` does not match `test-data` and `1` does not match `10`.
           # Comments skipped: a note saying nothing may COPY --from it is not
           # a use. No -q, so the first grep is never cut off mid-write.
-          re="(^|[[:space:],])(--)?from=${target//./\\.}([[:space:],]|$)"
+          q="[\"']"
+          re="(^|[[:space:],=]|$q)(--)?from=$q?(${target//./\\.}|$at)([[:space:],]|$q|$)"
           if grep -v '^[[:space:]]*#' "$DOCKERFILE" | grep -Ei "$re" > /dev/null; then
             echo "::error::$DOCKERFILE copies or mounts from '$TEST_TARGET', so building the shipped image would run the tests too."
             exit 1
@@ -686,6 +704,7 @@ jobs:
         env:
           RUN: ${{ steps.decide.outputs.run }}
           WHY: ${{ steps.decide.outputs.why }}
+          GUARD: ${{ steps.guard.outcome }}
           OUTCOME: ${{ steps.build.outcome }}
         run: |
           {
@@ -694,6 +713,7 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| Stage | \`${TEST_TARGET}\` in \`${DOCKERFILE}\` |"
+            echo "| Never shipped | ${GUARD:-not reached} |"
             if [ "${RUN:-}" = true ]; then
               echo "| Built | ${OUTCOME:-not reached} |"
             else
