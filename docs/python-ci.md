@@ -24,6 +24,7 @@ jobs:
 | Input | Type | Default | What it does |
 |---|---|---|---|
 | `python-version` | string | `"3.12"` | Version for uv to install. |
+| `node-version` | string | `""` | Also install this Node version, for tests that shell out to a Node tool (for example esbuild). Pass an exact version such as `22.23.5`, not `22`: a bare major takes the newest release on each run, so the same commit could test against a different Node. Empty installs no Node. |
 | `working-directory` | string | `"."` | Where the project is, if not the repo root. |
 | `config-dir` | string | `"."` | Where the vendored configs live, relative to `working-directory`. |
 | `lint` | boolean | `true` | `ruff check` and `ruff format --check`. |

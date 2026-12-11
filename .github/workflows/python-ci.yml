@@ -36,6 +36,17 @@ on:
         type: string
         default: "3.12"
 
+      node-version:
+        description: >-
+          Also install this Node version, for a project whose tests shell out
+          to a Node tool (polaris's mcp-server compiles with esbuild, and its
+          tests install the pinned esbuild with npm). Pass an exact version
+          (22.23.5, not 22), or the same commit can test against a different
+          Node. Empty, the default, installs no Node, so no caller changes
+          until it sets this.
+        type: string
+        default: ""
+
       working-directory:
         description: "Directory holding the project, if it is not the repo root."
         type: string
@@ -135,6 +146,18 @@ jobs:
 
       - name: Install Python
         run: uv python install "${{ inputs.python-version }}"
+
+      # Only when the caller asks for it. Into the job's own temp, for the
+      # same reason as uv above and web-ci's Node: the self-hosted runner's
+      # tool cache is shared and read-only, so the first Node version it has
+      # not cached would fail with `mkdir /opt/hostedtoolcache/node/<v>`.
+      - name: Install Node
+        if: ${{ inputs.node-version != '' }}
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.temp }}/tool-cache
+        with:
+          node-version: ${{ inputs.node-version }}
 
       # Fail here, with an actionable message, rather than three steps later
       # with ruff complaining about a file it cannot find.
