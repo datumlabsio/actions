@@ -891,6 +891,11 @@ jobs:
       - name: publish pushes what build-scan scanned, byte for byte
         run: python3 tests/container_publish_end_to_end.py
 
+      # The cleanup runs after the push. When it failed, publish failed and
+      # publish-charts was skipped, so releases shipped images and no charts.
+      - name: Dropping the scanned archives never fails publish
+        run: python3 tests/drop_archives_never_fails.py
+
   # And the negative case. hadolint has to refuse the bad Dockerfile, so this
   # runs it directly rather than through the workflow — a `uses:` job cannot be
   # continue-on-error, so a job meant to fail would just fail the run.
