@@ -1163,8 +1163,15 @@ jobs:
       # days, so a failed publish can be re-run across a weekend; dropped the
       # moment every push has succeeded. Deleting needs `actions: write`. A
       # caller that does not grant it is told, and the archives expire anyway.
+      #
+      # This runs after the images are pushed, so it must never fail publish:
+      # a failure here skips publish-charts and the release ships no charts.
+      # GitHub runs `bash -e`, where a failed `id=$(gh api ...)` ends the step
+      # before the `if` below can say so -- hence `|| id=""`, and
+      # continue-on-error for anything else this cleanup trips on.
       - name: Drop the scanned archives
         if: ${{ success() }}
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1172,7 +1179,7 @@ jobs:
           for d in "$RUNNER_TEMP"/scanned/*/; do
             name=$(basename "$d")
             id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=${name}" \
-                   --jq '.artifacts[0].id // empty' 2>/dev/null)
+                   --jq '.artifacts[0].id // empty' 2>/dev/null) || id=""
             if [ -z "$id" ] || ! gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null 2>&1; then
               echo "::notice::Could not delete ${name}; it expires in 3 days. Grant this job actions: write to drop it as soon as it is published."
               exit 0
